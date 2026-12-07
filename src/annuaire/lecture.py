@@ -1,7 +1,7 @@
 """Les sources de données : un contrat, trois lecteurs."""
 
 import csv
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -19,16 +19,34 @@ class Lecteur(Protocol):
 
 
 class LecteurCsv:
-    """Lit un CSV ligne à ligne."""
+    """Lit un CSV ligne à ligne.
 
-    def __init__(self, chemin: Path) -> None:
+    `colonnes` (séance 7) : ne construire que les champs utiles. Le CSV complet en
+    a 70, le modèle en lit 9 : construire 70 clés par ligne pour en jeter 61
+    coûtait le tiers du chargement (voir MESURES.md).
+    """
+
+    def __init__(self, chemin: Path, colonnes: Sequence[str] | None = None) -> None:
         self.chemin = chemin
+        self.colonnes = colonnes
 
     def lire(self) -> Iterator[dict[str, Any]]:
         with self.chemin.open(encoding="utf-8", newline="") as fichier:
-            for ligne in csv.DictReader(fichier):
+            lecteur = csv.reader(fichier)
+            entete = next(lecteur, [])
+            noms = list(self.colonnes) if self.colonnes is not None else entete
+            manquantes = [nom for nom in noms if nom not in entete]
+            if manquantes:
+                raise ValueError(
+                    f"colonnes absentes de {self.chemin.name} : {manquantes}"
+                )
+            positions = [entete.index(nom) for nom in noms]
+            for ligne in lecteur:
                 # Le piège du CSV : l'absence s'y écrit "". On rétablit le None.
-                yield {cle: valeur or None for cle, valeur in ligne.items()}
+                yield {
+                    nom: ligne[i] or None
+                    for nom, i in zip(noms, positions, strict=True)
+                }
 
 
 class LecteurParquet:

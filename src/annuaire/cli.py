@@ -29,6 +29,7 @@ from annuaire.base import (
     lister_departement_fstring,
 )
 from annuaire.config import (
+    COLONNES_RETENUES,
     DOSSIER_BRUT,
     FICHIER_CSV,
     FICHIER_CSV_COMPLET,
@@ -61,7 +62,7 @@ CODE_INJECTION = "059' OR '1'='1"
 def construire_lecteur(source: Source, nombre: int) -> Lecteur:
     """Construit le lecteur demandé par l'utilisateur."""
     if source == "csv":
-        return LecteurCsv(FICHIER_CSV)
+        return LecteurCsv(FICHIER_CSV, colonnes=COLONNES_RETENUES)
     if source == "parquet":
         return LecteurParquet(FICHIER_PARQUET)
     if source == "partitions":

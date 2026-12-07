@@ -87,3 +87,26 @@ def test_pagine_et_s_arrete_apres_une_page_courte(faux_get):  # type: ignore[no-
     assert len(resultat) == 237
     assert len(appels) == 3
     assert [a["params"]["offset"] for a in appels] == [0, 100, 200]
+
+
+# --- Séance 7 · étape 7 : ne lire que les colonnes utiles -----------------------------
+
+
+def test_lecteur_csv_restreint_aux_colonnes_demandees(tmp_path):  # type: ignore[no-untyped-def]
+    from annuaire.lecture import LecteurCsv
+
+    chemin = tmp_path / "e.csv"
+    chemin.write_text("a,b,c\n1,,3\n", encoding="utf-8")
+    assert list(LecteurCsv(chemin).lire()) == [{"a": "1", "b": None, "c": "3"}]
+    assert list(LecteurCsv(chemin, colonnes=["c", "b"]).lire()) == [
+        {"c": "3", "b": None}
+    ]
+
+
+def test_lecteur_csv_refuse_une_colonne_absente(tmp_path):  # type: ignore[no-untyped-def]
+    from annuaire.lecture import LecteurCsv
+
+    chemin = tmp_path / "e.csv"
+    chemin.write_text("a,b\n1,2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="zzz"):
+        list(LecteurCsv(chemin, colonnes=["a", "zzz"]).lire())
