@@ -62,9 +62,9 @@ class LecteurApi:
             reponse = requests.get(API_URL, params=parametres, timeout=TIMEOUT_SECONDES)
             reponse.raise_for_status()
             resultats: list[dict[str, Any]] = reponse.json()["results"]
-            if not resultats:
-                return
             yield from resultats
+            if len(resultats) < limite:  # page courte : c'était la dernière
+                return
 
 
 class LecteurPartitions:

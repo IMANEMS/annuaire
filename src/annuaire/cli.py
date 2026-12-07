@@ -15,7 +15,13 @@ import pandas as pd
 import sqlalchemy as sa
 from pydantic import ValidationError
 
-from annuaire.analyse import ResultatAnalyse, ResultatCle, analyser, analyser_cle
+from annuaire.analyse import (
+    ResultatAnalyse,
+    ResultatCle,
+    analyser,
+    analyser_cle,
+    part_public,
+)
 from annuaire.base import (
     charger,
     empreinte,
@@ -118,7 +124,6 @@ def lire_arguments(arguments: Sequence[str] | None = None) -> argparse.Namespace
 
 def afficher_resultat(resultat: ResultatAnalyse) -> None:
     """Journalise les agrégats et le nombre de rejets par motif."""
-    total = resultat.public + resultat.prive
     journal.info(
         "analyse terminée",
         extra={
@@ -127,7 +132,7 @@ def afficher_resultat(resultat: ResultatAnalyse) -> None:
             "ouverts_avec_departement": sum(resultat.par_departement.values()),
             "public": resultat.public,
             "prive": resultat.prive,
-            "part_public": round(resultat.public / total, 3) if total else 0.0,
+            "part_public_pct": round(part_public(resultat), 1),
         },
     )
     journal.info(

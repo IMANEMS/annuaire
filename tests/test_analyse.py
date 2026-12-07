@@ -9,6 +9,7 @@ from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from annuaire.analyse import analyser, ouverts_par_departement
 from annuaire.cli import lire_arguments
@@ -108,3 +109,33 @@ class AnalyseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- Séance 7 · étape 1 : le test qui échoue ----------------------------------------
+
+
+def test_les_deux_fonctions_repondent_a_la_meme_question(  # type: ignore[no-untyped-def]
+    tableau, brut, lecteur_de
+):
+    """La web app et la ligne de commande doivent afficher la même part de public."""
+    from annuaire.analyse import part_public, part_public_tableau
+
+    # 2 Public, 1 Privé, 1 sans statut : vérifiable de tête.
+    df = tableau(public=2, prive=1, sans_statut=1)
+    lecteur = lecteur_de(
+        [
+            brut(identifiant_de_l_etablissement=i, statut_public_prive=s)
+            for i, s in zip(
+                df["identifiant_de_l_etablissement"],
+                df["statut_public_prive"],
+                strict=True,
+            )
+        ]
+    )
+    assert part_public_tableau(df) == pytest.approx(part_public(analyser(lecteur)))
+
+
+def test_la_fabrique_refuse_une_cle_inconnue(brut):  # type: ignore[no-untyped-def]
+    """`nom` n'existe pas dans la source : le test croirait déformer, et non."""
+    with pytest.raises(KeyError):
+        brut(nom="")

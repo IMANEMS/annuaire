@@ -112,3 +112,29 @@ def analyser_cle(tout: pd.DataFrame) -> ResultatCle:
         [c for c in apercu if c in doublons.columns]
     ].to_string(index=False)
     return resultat
+
+
+# --- Séance 7 : la part d'établissements publics --------------------------------
+# Deux endroits du projet calculaient ce chiffre : la web app (sur le tableau) et
+# la ligne de commande (sur le résultat de l'analyse). On les sort en fonctions
+# pour pouvoir les confronter dans un test.
+
+
+def part_public_tableau(df: pd.DataFrame) -> float:
+    """Part d'établissements publics, en %, PARMI CEUX DONT LE STATUT EST CONNU.
+
+    Définition unique de l'indicateur (séance 7) : un statut absent n'est ni
+    public ni privé, il sort du dénominateur. Avant le correctif, la web app
+    divisait par toutes les lignes : 2 Public, 1 Privé, 1 sans statut donnait
+    50 % au lieu de 66,7 %.
+    """
+    statut = df["statut_public_prive"]
+    public = int((statut == "Public").sum())
+    prive = int((statut == "Privé").sum())
+    return public / (public + prive) * 100 if public + prive else 0.0
+
+
+def part_public(resultat: ResultatAnalyse) -> float:
+    """Part d'établissements publics, en %, calculée sur le résultat de l'analyse."""
+    total = resultat.public + resultat.prive
+    return resultat.public / total * 100 if total else 0.0

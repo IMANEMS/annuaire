@@ -25,7 +25,9 @@ class Etablissement(BaseModel):
     identifiant: str = Field(min_length=1)
     nom: str
     type_etablissement: str
-    statut: Literal["Public", "Privé"]
+    # Décision métier (séance 7) : un statut absent est accepté (None) ; c'est
+    # l'indicateur « part de public » qui l'exclut, explicitement.
+    statut: Literal["Public", "Privé"] | None = None
     code_departement: str
     departement: str = Field(min_length=1)
     region: str

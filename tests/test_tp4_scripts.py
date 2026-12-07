@@ -12,6 +12,10 @@ GENERATEUR = RACINE / "generer_donnees.py"
 CONVERTISSEUR = Path(__file__).resolve().parents[1] / "convertir.py"
 
 
+@unittest.skipUnless(
+    GENERATEUR.exists(),
+    "generer_donnees.py vient du cours, hors du dépôt : absent d'un clone neuf",
+)
 class ScriptsTp4Tests(unittest.TestCase):
     def test_generateur_refuse_ecrasement_et_remplace_atomiquement(self) -> None:
         with tempfile.TemporaryDirectory() as temporaire:

@@ -13,6 +13,8 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from annuaire.analyse import part_public_tableau
+
 FICHIER = Path(__file__).parent / "donnees" / "etablissements_complet.csv"
 TOUS = "Tous"
 COLONNES_AFFICHEES = {
@@ -126,9 +128,7 @@ c2.metric("Ouverts", f"{(resultat['etat'] == 'OUVERT').sum():,}".replace(",", " 
 c3.metric(
     "Fermés", f"{resultat['etat'].str.startswith('FERM').sum():,}".replace(",", " ")
 )
-part_public = (
-    (resultat["statut_public_prive"] == "Public").mean() if len(resultat) else 0
-)
+part_public = part_public_tableau(resultat) / 100
 c4.metric("Public", f"{part_public:.0%}")
 
 if resultat.empty:
