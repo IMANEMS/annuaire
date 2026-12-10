@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  qualite:
+    name: Style, typage et tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Installer uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Installer Python et les dépendances (versions figées par uv.lock)
+        run: uv sync --locked
+
+      - name: Style (ruff)
+        run: |
+          uv run ruff check src tests app.py
+          uv run ruff format --check src tests app.py
+
+      - name: Typage strict (mypy)
+        run: uv run mypy src
+
+      - name: Tests (pytest, sans réseau ni base à installer)
+        run: uv run pytest --cov=annuaire --cov-report=term-missing

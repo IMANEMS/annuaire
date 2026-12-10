@@ -1,321 +1,428 @@
 # annuaire
 
-Récupère 3 000 établissements scolaires depuis l'API de l'annuaire de l'Éducation
-nationale, garde ceux qui sont ouverts et ont un département, puis calcule le nombre
-d'établissements par département, la part public/privé et les ouvertures par année.
+[![CI](https://github.com/IMANEMS/annuaire/actions/workflows/ci.yml/badge.svg)](https://github.com/IMANEMS/annuaire/actions/workflows/ci.yml)
+
+Pipeline de données sur l'**annuaire des établissements scolaires** de l'Éducation
+nationale. Il récupère la totalité du jeu depuis l'API publique (près de
+**68 500 établissements**), contrôle et nettoie les données, les stocke en **Parquet
+partitionné** puis dans **PostgreSQL**, calcule des **agrégats par département**, et
+les présente dans un **tableau de bord Streamlit**.
+
+**▶ Tableau de bord en ligne : LIEN_APP**
+
+```
+ API data.education.gouv.fr
+        │  pagination par département, réessais, débit limité
+        ▼
+ donnees/brut/dep=XXX.parquet      107 partitions, écriture atomique, reprise
+        │  validation pydantic, dédoublonnage
+        ├──────────────► donnees/etablissements_complet.csv
+        │                donnees_app/etablissements.parquet ──► tableau de bord
+        ▼
+ PostgreSQL · table etablissement  upsert idempotent, une transaction par partition
+        │  GROUP BY dans la base
+        ▼
+ PostgreSQL · table agregat_departement
+```
+
+## En chiffres
+
+| | |
+|---|---:|
+| Lignes renvoyées par l'API (`total_count` du 10/11/2026) | 68 558 |
+| Partitions (départements et collectivités d'outre-mer) | 107 |
+| Établissements uniques (une ligne par UAI) | 68 473 |
+| Fiches multiples écartées et tracées | 85 |
+| Lignes écrites au second chargement | 0 |
+| Part d'établissements publics (statut connu) | 80,8 % |
+
+## Sommaire
+
+- [Installation](#installation)
+- [Utilisation](#utilisation)
+- [Organisation du code](#organisation-du-code)
+- [Ingestion depuis l'API](#ingestion-depuis-lapi)
+- [Qualité des données](#qualité-des-données)
+- [Base de données](#base-de-données)
+- [Agrégats](#agrégats)
+- [Tableau de bord](#tableau-de-bord)
+- [Configuration et journalisation](#configuration-et-journalisation)
+- [Tests et intégration continue](#tests-et-intégration-continue)
+- [Performances](#performances)
+- [Limites connues](#limites-connues)
 
 ## Installation
 
-Prérequis : Python 3.12+ et [uv](https://docs.astral.sh/uv/).
+Prérequis : Python 3.12+, [uv](https://docs.astral.sh/uv/), et Docker pour la base
+PostgreSQL.
 
 ```bash
-   git clone https://github.com/IMANEMS/annuaire.git
-   cd annuaire
-uv sync
+git clone https://github.com/IMANEMS/annuaire.git
+cd annuaire
+uv sync                      # crée l'environnement, versions figées par uv.lock
+cp .env.exemple .env         # configuration locale, jamais versionnée
+docker compose up -d         # PostgreSQL 16, sur le port 5433
 ```
 
-## Lancement
+## Utilisation
 
 ```bash
-uv run annuaire-ingest --source api
+# 1. Récupérer tout le jeu depuis l'API (reprend là où il s'était arrêté)
+uv run python -m annuaire --sauvegarder
+
+# 2. Charger en base puis calculer les agrégats (rejouable)
+uv run python -m annuaire --charger
+
+# 3. Explorer dans le navigateur
+uv run streamlit run app.py
 ```
 
-Options :
+Autres commandes :
 
-```bash
-uv run annuaire-ingest --source csv
-uv run annuaire-ingest --source parquet
-uv run annuaire-ingest --source api --nombre 500
+| Commande | Effet |
+|---|---|
+| `--agreger` | recalcule seulement la table `agregat_departement` |
+| `--csv` | régénère, sans réseau, le CSV et la version publiée du tableau de bord |
+| `--source partitions` | analyse les partitions (comptes, part du public, ouvertures par année) |
+| `--source api -n 500` | analyse rapide des 500 premiers enregistrements de l'API |
+| `--cle` | enquête sur les identifiants en double |
+| `--mur` | mesure le plafond de pagination de l'API |
+| `--injection` | compare une requête en f-string et une requête paramétrée |
+
+`uv run python -m annuaire --help` liste toutes les options.
+
+## Organisation du code
+
+```
+src/annuaire/
+├── config.py      constantes, et réglages lus dans l'environnement (pydantic-settings)
+├── modele.py      modèle pydantic d'un établissement : ce qui est valide ou non
+├── lecture.py     lecteurs interchangeables : API, CSV, Parquet, partitions
+├── ingestion.py   client API : réessais, débit, partitions, écriture atomique
+├── nettoyage.py   dédoublonnage par UAI
+├── analyse.py     agrégats en Python, et la définition de la part du public
+├── base.py        schéma SQLAlchemy Core, chargement idempotent, empreinte
+├── agregats.py    table d'agrégats par département, calculée dans la base
+├── indicateurs.py indicateurs du tableau de bord (taux, répartitions)
+├── journal.py     journalisation : identifiant d'exécution, format JSON
+└── cli.py         ligne de commande
+app.py             tableau de bord Streamlit (affichage seulement)
+donnees_app/       version publiée des données, lue par le tableau de bord en ligne
+bancs/             scripts de mesure (profilage, parallélisme)
+tests/             tests pytest, sans réseau ni base à installer
 ```
 
-Les sources CSV et Parquet lisent respectivement `donnees/etablissements.csv` et
-`donnees/etablissements.parquet`. Les données de test se préparent avec
-`python3 preparer_donnees.py` depuis le dossier parent du projet.
+Chaque lecteur expose la même méthode `lire()`. L'analyse ne dépend donc pas de la
+source : on passe d'un CSV à l'API ou aux partitions sans toucher au calcul.
 
-Le programme valide les enregistrements, compte les rejets par motif et exporte les
-établissements ouverts dans `export_annuaire.csv`.
+## Ingestion depuis l'API
 
-## TP4 — Mesures de performance
+Source : jeu *Annuaire de l'éducation* (`fr-en-annuaire-education`),
+[data.education.gouv.fr](https://data.education.gouv.fr).
 
-Jeu complet : **2 000 000 de lignes** (212 Mo) générées avec
-`python3 ../generer_donnees.py --dossier donnees_tp4`, puis converties avec
-`python convertir.py` et mesurées avec `python mesurer.py`. Les fichiers du TP4 sont
-isolés dans `donnees_tp4/` pour préserver les données de la séance 3.
+**Le plafond de pagination.** L'API refuse toute requête où `offset + limit` dépasse
+10 000 : `offset=9900&limit=100` passe, `offset=9950&limit=100` renvoie un `400`. Une
+pagination à plat ne lit donc que les 10 000 premières lignes sur 68 558.
 
-> Machine de mesure : Linux x86-64, 2 cœurs, Python 3.13, pandas 3.0, Polars 2.0.
-> Lors d'une première tentative sur le Mac, la génération s'était arrêtée à 1 434 223
-> lignes faute d'espace disque, et le Parquet datait encore du jeu de 200 000 lignes.
-> Le script `mesurer.py` refuse maintenant ce cas. Depuis, le jeu complet a été régénéré
-> et les quatre mesures ont été relancées sur le Mac; les résultats sont rapportés plus
-> bas séparément.
+**Le contournement : une partition par département.** Aucun département ne dépasse
+10 000 établissements (le plus gros, le Nord, en compte 2 492). Chaque département est
+lu séparément, avec un tri explicite (`order_by`) pour que les pages ne se recouvrent
+pas d'une requête à l'autre.
 
-### Étape 1 — Le poids des formats
+**Robustesse :**
 
-| Format | Taille | Gain vs CSV |
-|---|---:|---:|
-| CSV | 212 Mo | 1,0× |
-| Parquet sans compression | 40 Mo | 5,3× |
-| Parquet snappy | 24 Mo | 9,0× |
-| Parquet zstd | 14 Mo | 14,7× |
-| Parquet zstd + catégories | 14 Mo | 14,7× |
-| Parquet zstd partitionné (16 fichiers additionnés) | 29 Mo | 7,2× |
-
-**Pourquoi un format colonne compresse-t-il mieux qu'un CSV, à données égales ?**
-Le CSV range les valeurs ligne par ligne : un identifiant, un nom, une date, un
-département… des valeurs de nature différente qui se suivent, donc peu de répétitions
-exploitables. Parquet range toutes les valeurs d'une même colonne ensemble : elles
-ont le même type et se répètent énormément (16 départements, 2 états, 2 statuts). Parquet
-les encode d'abord par dictionnaire (chaque valeur distincte stockée une fois, puis des
-petits entiers codés en RLE / bit-packing), et le compresseur (snappy, zstd) travaille
-ensuite sur des données très homogènes. Résultat : 40 Mo avant même toute compression,
-14 Mo avec zstd.
-
-**Le partitionnement donne-t-il un fichier plus petit ? Sinon, à quoi sert-il ?**
-Non : 29 Mo contre 14 Mo. Chacun des 16 fichiers repart avec son propre dictionnaire,
-ses métadonnées et des blocs compressés plus petits, donc moins efficaces. Le
-partitionnement sert à **lire moins** : une requête sur un département n'ouvre que son
-dossier. Lire Paris seul prend 0,02 s, contre 0,14 s pour lire le fichier entier puis
-filtrer.
-
-**Pourquoi `category` ne change presque rien à la taille du Parquet ?** Parquet applique
-déjà l'encodage par dictionnaire aux colonnes à faible cardinalité
-(`RLE_DICTIONARY` dans les métadonnées). Le type `category` de pandas fait la même chose
-en mémoire, donc il n'apporte rien de plus sur disque.
-
-### Étape 2 et 3 — Quatre façons de compter
-
-Chaque approche est lancée dans son propre processus (`mesurer.py`).
-
-| Approche | Durée | Pic mémoire | × plus lent |
-|---|---:|---:|---:|
-| pandas naïf (boucle `iloc`) | 188,9 s | 884 Mo | 921× |
-| pandas `apply` | 15,0 s | 2 037 Mo | 73× |
-| pandas optimisé (`usecols` + `category` + vectorisé) | 2,3 s | 150 Mo | 11× |
-| Polars différé sur Parquet | 0,2 s | 103 Mo | 1× |
-
-Les quatre approches donnent exactement le même résultat :
-**1 940 295 établissements ouverts**, avec le même détail par département.
-
-**`apply` consomme-t-il plus ou moins de mémoire que la boucle `iloc` ? Pourquoi ?**
-Plus, environ 2,3 fois plus (2 037 Mo contre 884 Mo). `apply(axis=1)` construit une
-`Series` pour chacune des 2 millions de lignes et accumule les 2 millions de résultats
-dans une nouvelle `Series` avant de créer le masque, puis la copie filtrée du DataFrame.
-Tout cela s'ajoute au DataFrame complet déjà chargé. La boucle `iloc` crée aussi une
-`Series` par ligne, mais la jette aussitôt et ne garde qu'un petit dictionnaire. Elle
-est plus lente, mais elle a moins d'objets vivants en même temps.
-
-**Les trois leviers qui séparent la plus lente de la plus rapide :**
-
-1. **Lire moins** : seulement les 2 colonnes utiles sur 11 (`usecols`, ou la
-   projection automatique de Polars sur Parquet). Avec pandas, lire 2 colonnes du
-   Parquet prend 0,07 s contre 0,43 s pour tout le fichier. Un CSV ne permet pas ce
-   gain : il faut parcourir chaque ligne en entier pour trouver les séparateurs.
-2. **Un format colonne et typé** : Parquet évite d'analyser le texte du CSV et stocke
-   déjà les valeurs encodées par dictionnaire, et `category` fait de même en mémoire.
-3. **Vectoriser au lieu de boucler en Python** : une comparaison sur toute la colonne
-   exécutée en C/Rust, au lieu de 2 millions d'itérations de l'interpréteur. Polars
-   ajoute l'exécution différée : il optimise le plan (filtre et projection poussés
-   jusqu'à la lecture) et parallélise sur les cœurs.
-
-### Vérification complète sur le Mac
-
-Après régénération du CSV complet, les quatre méthodes ont été relancées dans des
-processus isolés sur macOS 26.6.2 arm64, Python 3.12.14. Les fichiers Parquet ont été
-recréés depuis ce CSV.
-
-| Approche | Durée | Pic mémoire | × plus lent |
-|---|---:|---:|---:|
-| pandas naïf (boucle `iloc`) | 50,7 s | 1 032 MiB | 185,1× |
-| pandas `apply` | 5,4 s | 2 205 MiB | 19,7× |
-| pandas optimisé | 0,9 s | 166 MiB | 3,2× |
-| Polars différé sur Parquet | 0,3 s | 102 MiB | 1× |
-
-Les quatre résultats concordent : **1 940 295 établissements ouverts**. Les tailles
-mesurées sur le même Mac étaient de 212,00 MiB pour le CSV, 40,19 MiB pour Parquet sans
-compression, 23,55 MiB avec Snappy, 14,45 MiB avec Zstd, 14,47 MiB avec Zstd et
-catégories, et 29,26 MiB pour le dossier partitionné.
-
-## Source des données
-
-Jeu *Annuaire de l'éducation* (`fr-en-annuaire-education`), ministère de l'Éducation
-nationale, https://data.education.gouv.fr — 3 000 enregistrements par défaut,
-récupérés par pages de 100.
-
-## TP5 — Tout ingérer, malgré l'API
-
-```bash
-uv run python -m annuaire --mur             # étape 1 : mesurer le plafond
-uv run python -m annuaire --sauvegarder     # étapes 2 à 4 : tout sauvegarder
-uv run python -m annuaire --cle             # étape 5 : la question de la clé
-uv run python -m annuaire --csv             # CSV sans doublon pour la web app
-uv run streamlit run app.py                 # la web app
-uv run python -m annuaire --source partitions   # analyser les 68 563
-```
-
-### Étape 1 — Le mur
-
-L'API refuse dès que **`offset + limit > 10 000`**. La contrainte porte sur la somme,
-pas sur l'offset seul :
-
-| limit | plus grand offset accepté | offset + limit |
-|---:|---:|---:|
-| 1 | 9 999 | 10 000 |
-| 100 | 9 900 | 10 000 |
-
-`offset=9950&limit=100` échoue déjà. Une pagination à plat ne lit donc que les 10 000
-premiers enregistrements.
-
-### Étapes 2 à 4 — Partitionner, réessayer, reprendre
-
-- **Partitions** : une par `code_departement` (aucune ne dépasse 10 000). La liste des
-  partitions est elle-même paginée et lue jusqu'au bout.
+- **Réessais** (décorateur `@reessayer`) : attente qui double à chaque échec
+  (0,5 · 1 · 2 · 4 s…), multipliée par un tirage aléatoire entre 0,5 et 1,5 pour
+  désynchroniser les clients, et en-tête `Retry-After` respecté. Seuls les codes
+  passagers sont réessayés (408, 425, 429, 500, 502, 503, 504). Un 400 ou un 404
+  remonte aussitôt : réessayer ne le corrigerait pas.
+- **Débit limité** (`Debit`) : 5 appels par seconde au plus.
+- **Écriture atomique** : chaque partition est écrite dans `dep=XXX.parquet.partiel`,
+  puis renommée. Une coupure en pleine écriture ne laisse jamais un fichier tronqué
+  sous le nom définitif.
+- **Reprise** : les partitions déjà présentes sont sautées. Relancer après une panne
+  reprend où l'on s'était arrêté.
 - **Garde-fou** : la somme des effectifs des partitions est comparée au `total_count`
-  de l'API ; si elle diffère, l'ingestion s'arrête (`IngestionIncomplete`). Même
-  contrôle à la fin sur les lignes écrites.
-- **Réessai** : `@reessayer()` (`src/annuaire/ingestion.py`, réglages dans `config.py`) — attente qui double
-  (0,5 · 1 · 2 · 4 s), multipliée par un tirage dans [0,5 ; 1,5], `Retry-After` écouté,
-  seuls 408/425/429/500/502/503/504 sont réessayés ; 400 et 404 remontent aussitôt.
-- **Débit** : `Debit(5)` impose 0,2 s minimum entre deux appels.
-- **Reprise** : un fichier `donnees/brut/dep=XXX.parquet` par partition, écrit dans
-  `.partiel` puis renommé ; les partitions déjà présentes sont sautées.
+  annoncé par l'API. S'ils diffèrent, l'ingestion s'arrête (`IngestionIncomplete`)
+  plutôt que de livrer un jeu incomplet sans le dire.
 
-### Résultat de l'ingestion
+## Qualité des données
 
-107 partitions (départements) sauvegardées dans `donnees/brut/`, **68 558 lignes = le
-`total_count` de l'API** le 10 novembre 2026 (l'énoncé annonçait 68 563 : la source
-bouge, c'est pourquoi on compare au total *du jour*).
+**Validation.** Chaque enregistrement passe par le modèle pydantic `Etablissement`.
+Un enregistrement invalide est rejeté et compté par motif, jamais ignoré en silence.
+Un statut public/privé absent est accepté : il est inconnu, et il est exclu du calcul
+de la part du public.
 
-### Étape 5 — La clé
+**Les doublons viennent de la source.** Sur 68 558 lignes, il n'y a que 68 473
+identifiants (UAI) distincts : 78 UAI apparaissent plusieurs fois (163 lignes). Ce
+n'est pas un défaut du découpage :
 
+- les 78 UAI ont toutes leurs copies **dans la même partition**. Les partitions étant
+  disjointes par construction, notre découpage n'a rien recopié ;
+- les copies **ne sont pas identiques** : ce sont des sites distincts sous un même UAI
+  (par exemple un CIO et son antenne, avec deux adresses) ;
+- les 163 lignes portent toutes `multi_uai = 1`, et ce sont les seules : la source
+  signale elle-même ces établissements.
+
+**Règle de dédoublonnage** (`nettoyage.dedoublonner`) : une ligne par UAI. On garde la
+fiche **la plus complète** (le plus de champs renseignés), puis, à égalité, la première
+selon `fiche_onisep`. La règle est déterministe : deux exécutions gardent les mêmes
+fiches. Les 85 fiches écartées sont écrites dans `donnees/ecartees.csv` et résumées par
+une ligne d'avertissement dans le journal.
+
+## Base de données
+
+**Schéma** (`base.py`, SQLAlchemy Core). La table `etablissement` reprend 20 colonnes
+choisies parmi les 71 de la source, avec une correspondance explicite (nom en base →
+nom dans la source). Deux colonnes viennent du pipeline : `charge_le` et `execution`.
+La clé primaire est l'UAI (`identifiant`).
+
+**Chargement idempotent.** Rejouer le chargement ne doit rien changer :
+
+```sql
+INSERT INTO etablissement (...) VALUES (...)
+ON CONFLICT (identifiant) DO UPDATE SET ...
+WHERE etablissement.nom IS DISTINCT FROM excluded.nom OR ...
+RETURNING identifiant;
 ```
-lignes                  : 68558
-identifiants distincts  : 68473
-identifiants en double  : 78 (163 lignes)
+
+- une ligne n'est réécrite que si une valeur a réellement changé. `IS DISTINCT FROM`
+  plutôt que `<>`, car `NULL <> 'Public'` ne vaut pas vrai ;
+- le nombre de lignes écrites est **mesuré** par `RETURNING`, car `rowcount` n'est
+  pas fiable avec `ON CONFLICT` ;
+- aucun `DELETE` ni `TRUNCATE` préalable.
+
+Mesuré sur PostgreSQL 16 avec les données réelles :
+
+| Passage | Lues | Écartées | Écrites | En base | Empreinte SHA-256 de la table |
+|---|---:|---:|---:|---:|---|
+| 1 | 68 558 | 85 | 68 473 | 68 473 | `3425ee4ba639625f…` |
+| 2 | 68 558 | 85 | **0** | 68 473 | `3425ee4ba639625f…` |
+
+La table est identique cellule par cellule après le second passage.
+
+**Par lots, une transaction par partition.** Les lignes sont envoyées par lots de
+2 000 : PostgreSQL accepte au plus 65 535 paramètres par instruction, soit 2 978 lignes
+de 22 colonnes. Le pipeline vérifie la taille du lot avant d'écrire. Chaque partition a
+sa propre transaction : si le chargement échoue au 59ᵉ département, les 58 précédents
+restent validés et la reprise ne repart pas de zéro.
+
+**Requêtes paramétrées.** Avec `code = "059' OR '1'='1"`, une requête construite en
+f-string renvoie toute la table (68 473 lignes). La même requête avec un paramètre lié
+(`:code`) en renvoie 0 : la valeur est traitée comme une donnée, jamais comme du SQL.
+Le projet n'utilise que des paramètres liés ; la version vulnérable n'existe que pour
+la démonstration (`--injection`).
+
+## Agrégats
+
+La table `agregat_departement` contient une ligne par département. Elle est **dérivée**
+de `etablissement` : `--charger` la recalcule après chaque chargement, et `--agreger`
+la recalcule seule.
+
+| Colonne | Définition |
+|---|---|
+| `code_departement` | code du département (clé primaire) |
+| `departement`, `region` | libellés |
+| `etablissements` | nombre de fiches en base |
+| `ouverts` | parmi elles, celles dont l'état vaut `OUVERT` |
+| `publics`, `prives` | parmi les ouverts, selon le statut |
+| `statut_inconnu` | parmi les ouverts, statut absent dans la source |
+| `part_public_pct` | `publics / (publics + prives) × 100`. `NULL` si aucun statut n'est connu |
+| `calcule_le`, `execution` | quand et par quelle exécution la ligne a été calculée |
+
+**Choix de conception :**
+
+- **Une seule définition de la part du public** (`analyse.part_public_comptes`),
+  utilisée par la table, la ligne de commande et le tableau de bord. Un statut inconnu sort
+  du dénominateur : 2 publics, 1 privé et 1 inconnu donnent 66,7 %, pas 50 %.
+- **Calcul dans la base** : le `GROUP BY` est exécuté par PostgreSQL, et seules les
+  107 lignes de résultat transitent par Python.
+- **Reconstruction complète dans une seule transaction** : un lecteur voit soit
+  l'ancienne table entière, soit la nouvelle, jamais un mélange. Un département qui
+  disparaît du détail disparaît aussi des agrégats.
+- **Garde-fou** : la somme de `etablissements` sur tous les départements doit égaler
+  le nombre de lignes de `etablissement`. Sinon, le calcul s'arrête
+  (`AgregatsIncoherents`) et l'ancienne table reste en place.
+
+**Résultats** (données du 10/11/2026) : 107 départements, 68 473 établissements, tous
+ouverts. Le jeu publié ne contient que des établissements ouverts. Le statut est
+inconnu pour 1 968 d'entre eux. La part du public est de **80,8 %** au niveau national.
+
+| Département | Établissements | Publics | Privés | Statut inconnu | Part du public |
+|---|---:|---:|---:|---:|---:|
+| 059 Nord | 2 492 | 1 925 | 500 | 67 | 79,4 % |
+| 013 Bouches-du-Rhône | 1 819 | 1 391 | 343 | 85 | 80,2 % |
+| 062 Pas-de-Calais | 1 663 | 1 425 | 200 | 38 | 87,7 % |
+| 069 Rhône | 1 543 | 1 080 | 423 | 40 | 71,9 % |
+| 077 Seine-et-Marne | 1 484 | 1 323 | 127 | 34 | 91,2 % |
+
+Les parts du public les plus basses de métropole sont celles du Morbihan et de la
+Vendée (52,2 %), où l'enseignement privé est historiquement très présent.
+
+Exemples de requêtes :
+
+```sql
+-- Les 10 départements où le privé pèse le plus
+SELECT code_departement, departement, ouverts, part_public_pct
+FROM agregat_departement
+WHERE part_public_pct IS NOT NULL
+ORDER BY part_public_pct
+LIMIT 10;
+
+-- Totaux par région
+SELECT region, sum(ouverts) AS ouverts,
+       round(100.0 * sum(publics) / nullif(sum(publics) + sum(prives), 0), 1)
+         AS part_public_pct
+FROM agregat_departement
+GROUP BY region
+ORDER BY ouverts DESC;
 ```
 
-**1. C'est la source qui duplique, pas notre partitionnement.** Preuves :
-
-- Les partitions sont **disjointes** par construction : chaque fichier vient d'un
-  `where code_departement="XXX"` différent. Or les **78 identifiants en double ont
-  leurs copies dans le même fichier** (78 / 78). Notre découpage n'a donc rien recopié :
-  l'API renvoie elle-même plusieurs lignes pour un seul filtre.
-- Les copies **ne sont pas identiques** (0 / 78) : ce ne sont pas des pages relues deux
-  fois, mais des fiches différentes. Exemple `0010053C` : le CIO d'Ambérieu-en-Bugey et
-  son antenne de Belley, deux adresses et deux téléphones sous le même UAI.
-- Les **163 lignes en double ont toutes `multi_uai = 1`**, et ce sont les seules
-  (68 395 lignes à 0). La source signale elle-même ces établissements : plusieurs
-  fiches (sites, antennes, fiches ONISEP) partagent un même UAI.
-
-C'est donc un **défaut de donnée**, pas un défaut de code : la somme de nos partitions
-égale le `total_count` de l'API, et aucun doublon ne traverse deux partitions.
-
-**2. La clé pour dédupliquer.** `identifiant_de_l_etablissement` seul n'est pas une clé
-pour ce jeu. La colonne qui diffère dans **toutes** les copies est `fiche_onisep` (78 / 78),
-et le couple **(`identifiant_de_l_etablissement`, `fiche_onisep`)** est unique sur les
-68 558 lignes (vérifié). C'est la clé d'une *ligne*. Si l'on veut une ligne par
-*établissement* (UAI), il ne faut pas supprimer au hasard : il faut choisir une règle
-(par exemple garder la fiche principale) ou agréger les sites — c'est une décision
-métier, à documenter, pas un nettoyage technique.
-
-### Export CSV sans doublon (web app)
-
-`--sauvegarder` écrit, à la fin, `donnees/etablissements_complet.csv` (`--csv` le
-régénère seul, sans réseau). Une ligne par UAI : pour les 78 UAI à fiches multiples,
-on garde **la fiche la plus complète** (le plus de champs renseignés), puis la première
-selon `fiche_onisep` à égalité — règle déterministe, dans `nettoyage.dedoublonner`.
-La colonne `position` est retirée : elle double `latitude` et `longitude`.
-
-## TP6 — Faire atterrir les données
+## Tableau de bord
 
 ```bash
-docker compose up -d                        # PostgreSQL (compose.yaml), port 5433
-cp .env.exemple .env                        # puis adapter si besoin
-uv run python -m annuaire --charger         # charger les 107 partitions
-uv run python -m annuaire --charger         # rejouer : 0 ligne écrite
-uv run python -m annuaire --injection       # f-string contre paramètre lié
+uv run streamlit run app.py
 ```
 
-### Configuration (étape 1)
+En ligne : **LIEN_APP**
 
-`config.Reglages` (pydantic-settings) lit les variables `ANNUAIRE_*` dans
-l'environnement ou dans `.env`. `.env` est ignoré par Git
-(`git check-ignore -v .env` → `.gitignore:17:.env`), `.env.exemple` est versionné.
-Sans `ANNUAIRE_BASE_URL`, ou avec un lot qui n'est pas un entier ≥ 1, le pipeline refuse
-de démarrer (`ERROR configuration invalide`, code retour 2). Aucune URL, aucun nom de
-base ni mot de passe dans `src/` (vérifié par un test). Deux propriétés :
-`url_connexion` (pour se connecter) et `url_journal` (mot de passe remplacé par `***`).
+**Six indicateurs clés**, recalculés à chaque filtre :
 
-### Schéma et clé (étape 2)
+| Indicateur | Définition |
+|---|---|
+| Établissements | établissements ouverts dans la sélection |
+| Part du public | public / (public + privé), statuts connus |
+| Éducation prioritaire | part des écoles et collèges classés REP ou REP+ |
+| Restauration | part des établissements avec cantine |
+| Internat | part des établissements avec hébergement |
+| Accueil ULIS | part des établissements avec une unité pour élèves handicapés |
 
-Table `etablissement` en SQLAlchemy Core (`src/annuaire/base.py`) : 20 colonnes choisies
-parmi les 71, avec la correspondance explicite `CORRESPONDANCE` (nom en base → nom dans
-la source), plus `charge_le` et `execution`, qui viennent du pipeline.
+Chaque taux est calculé **parmi les établissements dont l'information est
+renseignée** : une case vide n'est ni un oui ni un non. Les calculs sont dans
+`annuaire.indicateurs`, couverts par des tests, et `app.py` ne fait que l'affichage.
 
-**Décision sur la clé : `identifiant` (l'UAI) est la clé primaire, une ligne par UAI.**
+**Cinq onglets :**
 
-- `(identifiant, fiche_onisep)` est unique, mais `fiche_onisep` est vide sur 56 758
-  lignes : une clé primaire ne peut pas contenir de `NULL`.
-- Les 78 UAI à fiches multiples (`multi_uai = 1`, 85 lignes de trop) viennent de la
-  source (TP5). Pour chacun, on garde **la fiche la plus complète**
-  (`nettoyage.dedoublonner`), règle déterministe.
-- Rien n'est perdu en silence : les fiches écartées sont écrites dans
-  `donnees/ecartees.csv` et résumées par **une** ligne `WARNING` du journal.
-- Si un même UAI apparaissait dans deux partitions, la seconde transaction écraserait la
-  première : dans ce cas, le chargement **refuse de partir** (`ChargementRefuse`).
+- **Vue d'ensemble** : établissements par type et par statut, part du public,
+  ouvertures par année depuis 2000, et le privé par type de contrat ;
+- **Carte** : chaque établissement, coloré selon son statut. La vue se cadre sur la
+  métropole quand elle domine la sélection ;
+- **Territoires** : part du public par région (avec la moyenne en repère), les
+  15 départements les mieux dotés, et un tableau comparatif de tous les départements ;
+- **Offre de formation** : services (restauration, internat, ULIS, SEGPA, GRETA,
+  apprentissage), voies et options des lycées, sections spécifiques ;
+- **Annuaire** : la liste filtrée, exportable en CSV.
 
-### Chargement (étape 3)
+**Filtres** : recherche par nom, commune ou UAI, région, département, type, statut,
+éducation prioritaire et services.
 
-`INSERT … ON CONFLICT (identifiant) DO UPDATE … WHERE <une colonne métier IS DISTINCT
-FROM la nouvelle valeur> RETURNING identifiant`.
+**Données.** En local, le tableau de bord lit `donnees/etablissements_complet.csv`.
+Ce dossier n'est pas versionné : en ligne, il lit donc
+`donnees_app/etablissements.parquet`, une version publiée limitée aux 39 colonnes
+utiles (4,5 Mo en zstd), régénérée par `--csv`.
 
-- **Par lots** de 2 000 lignes, une instruction par lot. PostgreSQL accepte au plus
-  **65 535 paramètres** par instruction : 2 000 × 22 colonnes = 44 000 passent,
-  3 000 × 22 = 66 000 non (lot maximal 2 978). Le pipeline le vérifie avant d'écrire.
-- **Une transaction par partition** (`engine.begin()`) : si le chargement tombe au 059,
-  les partitions précédentes restent validées (testé).
-- **Lignes écrites mesurées** avec `RETURNING`, car `rowcount` vaut -1 avec `ON CONFLICT`.
-  Le `WHERE … IS DISTINCT FROM` fait qu'une ligne inchangée n'est ni réécrite ni
-  comptée ; `IS DISTINCT FROM` plutôt que `<>`, car `NULL <> 'Public'` n'est pas vrai.
-- **Aucun `DELETE`, aucun `TRUNCATE`.**
+**Quelques constats** (données du 10/11/2026) :
 
-**Injection** avec `code = "059' OR '1'='1"` :
+- 80,8 % des établissements sont publics. La part du public descend à 58,6 % en
+  Bretagne et 61,8 % dans les Pays de la Loire, et à 61,7 % à Paris.
+- 13,3 % des écoles et collèges relèvent de l'éducation prioritaire. La
+  Seine-Saint-Denis est à 52,2 %.
+- 3 461 établissements privés sont hors contrat : l'État n'y rémunère pas les
+  enseignants.
 
-| Style | Lignes renvoyées |
+## Configuration et journalisation
+
+**Configuration hors du code.** Les réglages propres à une machine sont lus dans
+l'environnement ou dans `.env` (variables `ANNUAIRE_*`, voir `.env.exemple`) et
+validés par pydantic-settings. Sans URL de base, ou avec un lot invalide, le programme
+refuse de démarrer avec un message clair (code retour 2). Aucune URL, aucun mot de
+passe dans `src/`, et un test le vérifie. `.env` est ignoré par Git.
+
+| Variable | Rôle | Défaut |
+|---|---|---|
+| `ANNUAIRE_BASE_URL` | URL de connexion PostgreSQL | obligatoire |
+| `ANNUAIRE_SOURCE` | dossier des partitions | `donnees/brut` |
+| `ANNUAIRE_LOT` | lignes par instruction `INSERT` | `2000` |
+| `ANNUAIRE_NIVEAU_JOURNAL` | `DEBUG`, `INFO`, `WARNING` ou `ERROR` | `INFO` |
+| `ANNUAIRE_JOURNAL_JSON` | journal en JSON, une ligne par évènement | `false` |
+
+**Journal.** Aucun `print` dans `src/` (vérifié par un test). Chaque exécution reçoit
+un identifiant, posé par un `logging.Filter` sur le gestionnaire : il apparaît sur
+**toutes** les lignes, y compris celles des bibliothèques, et il est écrit dans la
+colonne `execution` de la base. Le contexte passe par `extra={...}` (une ligne par
+partition, avec ses comptes et sa durée). Le mot de passe de l'URL n'apparaît jamais :
+il est remplacé par `***`.
+
+## Tests et intégration continue
+
+```bash
+uv run ruff check src tests && uv run ruff format --check src tests
+uv run mypy src                      # typage strict
+uv run pytest --cov=annuaire         # 73 tests
+```
+
+Les tests tournent sans réseau et sans base à installer :
+
+- l'API est simulée (`httpx.MockTransport`, faux `requests.get`) pour tester les
+  réessais, le débit, la pagination et la reprise ;
+- la base est un fichier SQLite temporaire, qui accepte le même
+  `ON CONFLICT … WHERE … RETURNING` que PostgreSQL ;
+- des fabriques pytest (`tests/conftest.py`) construisent des enregistrements valides,
+  et `parametrize` couvre les cas limites (codes de département, statut absent).
+
+À chaque `push` sur `main` et à chaque pull request, GitHub Actions
+(`.github/workflows/ci.yml`) installe l'environnement exact de `uv.lock`, puis lance
+ruff, mypy et pytest. Le badge en haut de cette page indique l'état de la dernière
+exécution.
+
+## Performances
+
+Le détail des mesures et leur protocole sont dans [`MESURES.md`](MESURES.md). En
+résumé :
+
+**Formats de stockage** (jeu synthétique de 2 millions de lignes) :
+
+| Format | Taille |
 |---|---:|
-| f-string dans `sa.text(...)` | **68 473** — toute la table : `OR '1'='1'` est toujours vrai |
-| paramètre lié (`:code`) | **0** — la base cherche le département nommé littéralement `059' OR '1'='1` |
+| CSV | 212 Mo |
+| Parquet zstd | 14 Mo (÷ 15) |
+| Parquet zstd partitionné | 29 Mo |
 
-(Pour comparaison, `code = "059"` renvoie 2 492 lignes.)
+Le partitionnement alourdit le stockage : chaque fichier a ses propres métadonnées et
+compresse moins de lignes à la fois. Il ne sert pas à gagner de la place, mais à
+**lire moins** : une requête sur un département n'ouvre que son fichier.
 
-### Journal (étape 4)
+**Quatre façons de compter les établissements ouverts**, même résultat (1 940 295) :
 
-Plus aucun `print` dans `src/` (vérifié par un test). `src/annuaire/journal.py` :
-identifiant d'exécution posé par un `logging.Filter` sur chaque ligne (et écrit dans la
-colonne `execution`), contexte dans `extra={...}`, une ligne par partition, niveaux
-DEBUG / INFO / WARNING / ERROR, `sqlalchemy.engine` et `httpx` à WARNING, mode JSON avec
-`ANNUAIRE_JOURNAL_JSON=true`. L'URL n'apparaît que sous sa forme masquée.
+| Approche | Durée | Pic mémoire |
+|---|---:|---:|
+| pandas, boucle `iloc` | 50,7 s | 1 032 Mio |
+| pandas, `apply(axis=1)` | 5,4 s | 2 205 Mio |
+| pandas, `usecols` + `category` + vectorisé | 0,9 s | 166 Mio |
+| Polars, évaluation différée sur Parquet | 0,3 s | 102 Mio |
 
-### Rejouer (étape 5)
+L'écart vient surtout de la boucle Python, ligne par ligne, remplacée par des
+opérations sur des colonnes entières, et de la lecture des seules colonnes utiles.
 
-Mesuré sur PostgreSQL 16 (Docker), le 10 novembre 2026, sur les 68 558 lignes réelles :
+**Chargement du CSV complet.** Le profilage a montré que le temps partait dans le
+découpage du texte et la construction de dictionnaires de 70 clés, pas dans la
+validation pydantic (9 %). Ne lire que les 11 colonnes utiles a réduit le chargement
+de **37 %** (0,542 s → 0,344 s).
 
-| Passage | Exécution | Lues | Écartées | **Écrites** | En base | Empreinte SHA-256 |
-|---|---|---:|---:|---:|---:|---|
-| 1 | `0d5300e8` | 68 558 | 85 | 68 473 | 68 473 | `3425ee4ba639625f…` |
-| 2 | `4db475ec` | 68 558 | 85 | **0** | 68 473 | `3425ee4ba639625f…` |
+**Parallélisme.** Les threads accélèrent les attentes réseau (4,06 s → 0,26 s), mais
+pas le calcul Python, à cause du GIL. Les processus gagnent un peu sur un calcul lourd
+(1,51 s → 1,12 s), mais ralentissent un travail court (0,10 s → 0,92 s) : envoyer les
+données aux processus coûte alors plus cher que le calcul lui-même.
 
-**Oui, la base est identique après le second chargement**, cellule par cellule,
-`charge_le` et `execution` compris : le second passage n'a modifié aucune ligne, car
-aucune valeur métier n'avait changé. Vérifié par :
+## Limites connues
 
-- le nombre de lignes écrites, mesuré par `RETURNING` : 0 ;
-- l'empreinte de toute la table, triée par identifiant (`base.empreinte`), identique
-  avant et après ; en SQL :
-  ```sql
-  SELECT count(*), md5(string_agg(e::text, '|' ORDER BY identifiant)) FROM etablissement e;
-  ```
-- `SELECT DISTINCT execution FROM etablissement;` ne renvoie que `0d5300e8`, l'identifiant
-  du premier passage : aucune ligne ne porte celui du second.
-
-> Note : la base Docker écoute sur le port **5433** du Mac (`compose.yaml`), car un autre
-> PostgreSQL occupait déjà 5432 sur la machine de développement.
+- Le jeu publié ne contient que des établissements ouverts : la colonne `ouverts` des
+  agrégats égale aujourd'hui `etablissements`. Elle est gardée pour le jour où la
+  source inclurait les fermetures.
+- Une ligne par UAI : pour les 78 établissements à plusieurs sites, seule la fiche la
+  plus complète est en base. Les autres sont conservées dans `donnees/ecartees.csv`.
+- Le tableau de bord lit un fichier et non la base : il fonctionne sans PostgreSQL,
+  mais il reflète le dernier export. En ligne, il montre la version publiée dans
+  `donnees_app/`, mise à jour à chaque `--csv` suivi d'un commit.
+- La base PostgreSQL tourne dans Docker avec un mot de passe de développement local,
+  qui n'est pas destiné à la production.

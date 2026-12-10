@@ -1,8 +1,8 @@
 """Interface en ligne de commande.
 
-Analyser (séances 1 à 4), tout sauvegarder depuis l'API (TP 5), charger en base
-(TP 6). Plus aucun `print` : tout passe par le journal, avec l'identifiant
-d'exécution sur chaque ligne.
+Analyser, tout sauvegarder depuis l'API, charger en base et calculer les agrégats.
+Aucun `print` : tout passe par le journal, avec l'identifiant d'exécution sur
+chaque ligne.
 """
 
 import argparse
@@ -15,6 +15,7 @@ import pandas as pd
 import sqlalchemy as sa
 from pydantic import ValidationError
 
+from annuaire.agregats import calculer_agregats
 from annuaire.analyse import (
     ResultatAnalyse,
     ResultatCle,
@@ -31,6 +32,7 @@ from annuaire.base import (
 from annuaire.config import (
     COLONNES_RETENUES,
     DOSSIER_BRUT,
+    FICHIER_APP,
     FICHIER_CSV,
     FICHIER_CSV_COMPLET,
     FICHIER_EXPORT,
@@ -42,7 +44,13 @@ from annuaire.config import (
     Reglages,
     ReglagesJournal,
 )
-from annuaire.ingestion import Api, exporter_csv, sauvegarder_tout, trouver_mur
+from annuaire.ingestion import (
+    Api,
+    exporter_csv,
+    publier_pour_app,
+    sauvegarder_tout,
+    trouver_mur,
+)
 from annuaire.journal import configurer_journal
 from annuaire.lecture import (
     Lecteur,
@@ -90,12 +98,12 @@ def lire_arguments(arguments: Sequence[str] | None = None) -> argparse.Namespace
     action.add_argument(
         "--mur",
         action="store_true",
-        help="TP 5 · étape 1 : mesurer le plafond offset + limit de l'API",
+        help="mesurer le plafond offset + limit de l'API",
     )
     action.add_argument(
         "--sauvegarder",
         action="store_true",
-        help=f"TP 5 · étapes 2 à 4 : sauvegarder toute l'API dans {DOSSIER_BRUT}/",
+        help=f"sauvegarder toute l'API par département dans {DOSSIER_BRUT}/",
     )
     action.add_argument(
         "--csv",
@@ -105,17 +113,22 @@ def lire_arguments(arguments: Sequence[str] | None = None) -> argparse.Namespace
     action.add_argument(
         "--cle",
         action="store_true",
-        help="TP 5 · étape 5 : comparer lignes et identifiants distincts",
+        help="comparer lignes et identifiants distincts (enquête sur les doublons)",
     )
     action.add_argument(
         "--charger",
         action="store_true",
-        help="TP 6 : charger les partitions en base (upsert rejouable)",
+        help="charger les partitions en base (upsert rejouable), puis les agrégats",
+    )
+    action.add_argument(
+        "--agreger",
+        action="store_true",
+        help="recalculer la table agregat_departement à partir de la base",
     )
     action.add_argument(
         "--injection",
         action="store_true",
-        help="TP 6 : comparer f-string et paramètre lié face à une injection",
+        help="comparer f-string et paramètre lié face à une injection SQL",
     )
     options = parser.parse_args(arguments)
     if options.nombre <= 0:
@@ -155,7 +168,7 @@ def afficher_resultat(resultat: ResultatAnalyse) -> None:
 
 
 def afficher_cle(resultat: ResultatCle) -> None:
-    """Journalise l'enquête sur les doublons d'identifiant (TP 5 · étape 5)."""
+    """Journalise l'enquête sur les doublons d'identifiant."""
     journal.info(
         "analyse de la clé",
         extra={
@@ -178,7 +191,7 @@ def afficher_cle(resultat: ResultatCle) -> None:
 
 
 def exporter() -> None:
-    """Écrit le CSV de la web app, une ligne par UAI."""
+    """Écrit le CSV de la web app (une ligne par UAI) et sa version publiée."""
     lues, ecrites = exporter_csv(DOSSIER_BRUT, FICHIER_CSV_COMPLET)
     journal.info(
         "CSV exporté",
@@ -188,10 +201,15 @@ def exporter() -> None:
             "doublons_retires": lues - ecrites,
         },
     )
+    publies = publier_pour_app(FICHIER_CSV_COMPLET, FICHIER_APP)
+    journal.info(
+        "version publiée pour la web app",
+        extra={"fichier": str(FICHIER_APP), "etablissements": publies},
+    )
 
 
-def executer_tp5(options: argparse.Namespace) -> None:
-    """Les actions du TP 5."""
+def executer_ingestion(options: argparse.Namespace) -> None:
+    """Les actions sur l'API et les fichiers : mur, sauvegarde, CSV, clé."""
     if options.csv:
         exporter()
         return
@@ -244,8 +262,8 @@ def lire_reglages() -> Reglages:
         raise SystemExit(2) from erreur
 
 
-def executer_tp6(options: argparse.Namespace, execution: str) -> None:
-    """Les actions du TP 6 : charger en base, et la démonstration d'injection."""
+def executer_base(options: argparse.Namespace, execution: str) -> None:
+    """Les actions sur la base : charger, agréger, démonstration d'injection."""
     reglages = lire_reglages()
     journal.info("connexion à la base", extra={"base": reglages.url_journal})
     engine = sa.create_engine(reglages.url_connexion)
@@ -257,6 +275,9 @@ def executer_tp6(options: argparse.Namespace, execution: str) -> None:
             journal.info(
                 "empreinte de la table", extra={"lignes": lignes, "sha256": somme}
             )
+            calculer_agregats(engine, execution)
+        elif options.agreger:
+            calculer_agregats(engine, execution)
         else:
             with engine.connect() as connexion:
                 avec_fstring = len(
@@ -283,11 +304,11 @@ def main(arguments: Sequence[str] | None = None) -> None:
         reglages_journal.niveau_journal, reglages_journal.journal_json
     )
     try:
-        if options.charger or options.injection:
-            executer_tp6(options, execution)
+        if options.charger or options.agreger or options.injection:
+            executer_base(options, execution)
             return
         if options.mur or options.sauvegarder or options.csv or options.cle:
-            executer_tp5(options)
+            executer_ingestion(options)
             return
 
         lecteur = construire_lecteur(options.source, options.nombre)

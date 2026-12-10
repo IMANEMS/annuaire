@@ -120,6 +120,16 @@ def analyser_cle(tout: pd.DataFrame) -> ResultatCle:
 # pour pouvoir les confronter dans un test.
 
 
+def part_public_comptes(public: int, prive: int) -> float | None:
+    """Part d'établissements publics, en %, parmi les statuts connus.
+
+    La définition de référence : la ligne de commande, la web app et la table
+    d'agrégats l'utilisent toutes. None s'il n'y a aucun statut connu.
+    """
+    connus = public + prive
+    return public / connus * 100 if connus else None
+
+
 def part_public_tableau(df: pd.DataFrame) -> float:
     """Part d'établissements publics, en %, PARMI CEUX DONT LE STATUT EST CONNU.
 
@@ -131,10 +141,11 @@ def part_public_tableau(df: pd.DataFrame) -> float:
     statut = df["statut_public_prive"]
     public = int((statut == "Public").sum())
     prive = int((statut == "Privé").sum())
-    return public / (public + prive) * 100 if public + prive else 0.0
+    part = part_public_comptes(public, prive)
+    return 0.0 if part is None else part
 
 
 def part_public(resultat: ResultatAnalyse) -> float:
     """Part d'établissements publics, en %, calculée sur le résultat de l'analyse."""
-    total = resultat.public + resultat.prive
-    return resultat.public / total * 100 if total else 0.0
+    part = part_public_comptes(resultat.public, resultat.prive)
+    return 0.0 if part is None else part

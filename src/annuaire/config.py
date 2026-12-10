@@ -67,6 +67,50 @@ COLONNE_IDENTIFIANT: str = "identifiant_de_l_etablissement"
 DOSSIER_BRUT: Path = Path("donnees/brut")
 # Export pour la web app : une ligne par établissement (UAI), sans doublon.
 FICHIER_CSV_COMPLET: Path = Path("donnees/etablissements_complet.csv")
+# Version publiée pour la web app en ligne : versionnée dans Git (contrairement à
+# donnees/), en Parquet zstd, limitée aux colonnes que l'app affiche ou filtre.
+FICHIER_APP: Path = Path("donnees_app/etablissements.parquet")
+COLONNES_APP: list[str] = [
+    "identifiant_de_l_etablissement",
+    "nom_etablissement",
+    "type_etablissement",
+    "statut_public_prive",
+    "etat",
+    "nom_commune",
+    "code_postal",
+    "code_departement",
+    "libelle_departement",
+    "libelle_region",
+    "adresse_1",
+    "telephone",
+    "mail",
+    "web",
+    "date_ouverture",
+    "date_maj_ligne",
+    "latitude",
+    "longitude",
+    "libelle_academie",
+    "type_contrat_prive",
+    "appartenance_education_prioritaire",
+    "restauration",
+    "hebergement",
+    "ulis",
+    "segpa",
+    "apprentissage",
+    "greta",
+    "post_bac",
+    "voie_generale",
+    "voie_technologique",
+    "voie_professionnelle",
+    "lycee_des_metiers",
+    "lycee_agricole",
+    "section_sport",
+    "section_europeenne",
+    "section_internationale",
+    "section_arts",
+    "section_cinema",
+    "section_theatre",
+]
 COLONNE_FICHE_ONISEP: str = "fiche_onisep"
 
 

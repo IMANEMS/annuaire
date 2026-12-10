@@ -28,9 +28,11 @@ from annuaire.config import (
     CODES_REESSAYABLES,
     COLONNE_IDENTIFIANT,
     COLONNE_PARTITION,
+    COLONNES_APP,
     DEBIT_PAR_SECONDE,
     DOSSIER_BRUT,
     FACTEUR_ATTENTE,
+    FICHIER_APP,
     FICHIER_CSV_COMPLET,
     PLAFOND_API,
     TAILLE_PAGE,
@@ -403,3 +405,20 @@ def exporter_csv(
     propre.to_csv(provisoire, index=False, encoding="utf-8")
     provisoire.replace(cible)
     return len(tout), len(propre)
+
+
+def publier_pour_app(
+    source: Path = FICHIER_CSV_COMPLET, cible: Path = FICHIER_APP
+) -> int:
+    """Écrit la version publiée de l'annuaire, lue par la web app en ligne.
+
+    Toutes les colonnes restent du texte, comme dans la web app : les zéros de
+    tête des codes (01505, 001) sont conservés. Écriture atomique. Renvoie le
+    nombre d'établissements publiés.
+    """
+    donnees = pd.read_csv(source, dtype=str, usecols=COLONNES_APP)[COLONNES_APP]
+    cible.parent.mkdir(parents=True, exist_ok=True)
+    provisoire = cible.with_name(cible.name + ".partiel")
+    donnees.to_parquet(provisoire, index=False, compression="zstd")
+    provisoire.replace(cible)
+    return len(donnees)

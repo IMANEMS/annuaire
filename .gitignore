@@ -17,3 +17,6 @@ data/
 .env
 donnees/
 donnees_tp4/
+
+# Couverture des tests
+.coverage
