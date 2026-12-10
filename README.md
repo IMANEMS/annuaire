@@ -8,7 +8,7 @@ nationale. Il récupère la totalité du jeu depuis l'API publique (près de
 partitionné** puis dans **PostgreSQL**, calcule des **agrégats par département**, et
 les présente dans un **tableau de bord Streamlit**.
 
-**▶ Tableau de bord en ligne : LIEN_APP**
+**▶ Tableau de bord en ligne : [annuaire-education.streamlit.app](https://annuaire-education.streamlit.app)**
 
 ```
  API data.education.gouv.fr
@@ -284,7 +284,7 @@ ORDER BY ouverts DESC;
 uv run streamlit run app.py
 ```
 
-En ligne : **LIEN_APP**
+En ligne : **[annuaire-education.streamlit.app](https://annuaire-education.streamlit.app)**
 
 **Six indicateurs clés**, recalculés à chaque filtre :
 
